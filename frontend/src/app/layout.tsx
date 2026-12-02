@@ -21,7 +21,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           <footer className="border-t bg-background">
             <div className="mx-auto flex max-w-5xl flex-col gap-1 px-4 py-4 text-xs text-muted-foreground sm:flex-row sm:justify-between">
               <span>Your data is processed only on your own PC. This website never receives your files.</span>
-              <span>Developed by ITSD</span>
+              <span>Developed by: Data Team</span>
             </div>
           </footer>
         </TooltipProvider>
