@@ -77,6 +77,7 @@ export default function HomePage() {
               format Excel can&apos;t read. This converter splits them into CSV files you can actually use, keeping
               related rows together. No coding needed.
             </p>
+            <p className="text-sm text-muted-foreground">Made for internal use within MR DIY.</p>
             <div className="flex flex-wrap gap-2">
               <Button asChild size="lg">
                 <Link href="/convert/">
