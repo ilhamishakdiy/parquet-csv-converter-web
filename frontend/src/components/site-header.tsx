@@ -9,6 +9,7 @@ const NAV = [
   { href: "/", label: "Home" },
   { href: "/convert/", label: "Converter" },
   { href: "/start/", label: "How to start" },
+  { href: "/sop/", label: "SOP" },
 ];
 
 function isActive(pathname: string, href: string): boolean {
