@@ -9,6 +9,7 @@ import type { BrowseResult } from "@/lib/types";
 /** Asks the local converter to open a Windows Explorer dialog and returns the chosen path. */
 export function BrowseButton({
   kind,
+  format = "parquet",
   initialPath,
   onPicked,
   onError,
@@ -18,6 +19,8 @@ export function BrowseButton({
   children,
 }: {
   kind: "file" | "folder";
+  /** File type shown in the dialog's filter. */
+  format?: "parquet" | "csv";
   initialPath?: string;
   onPicked: (path: string, result: BrowseResult) => void;
   onError: (message: string | null) => void;
@@ -38,7 +41,7 @@ export function BrowseButton({
         setWaiting(true);
         onError(null);
         try {
-          const result = await api.browse(kind, initialPath);
+          const result = await api.browse(kind, initialPath, format);
           if (result.path) onPicked(result.path, result);
         } catch (err) {
           onError(err instanceof ApiError ? err.message : String(err));

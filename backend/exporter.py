@@ -69,8 +69,9 @@ def remove_tree(path: Path) -> None:
 
 
 class Status:
-    def __init__(self, path: Path, parts_total: int):
+    def __init__(self, path: Path, parts_total: int, stages: dict[str, tuple[float, float]] = STAGE_PROGRESS):
         self.path = path
+        self.stages = stages
         self.data = {
             "state": "running",
             "stage": "checking_source",
@@ -89,11 +90,11 @@ class Status:
 
     def stage(self, name: str) -> None:
         self.data["stage"] = name
-        self.data["progress"] = STAGE_PROGRESS[name][0]
+        self.data["progress"] = self.stages[name][0]
         self.flush()
 
     def within(self, fraction: float) -> None:
-        lo, hi = STAGE_PROGRESS[self.data["stage"]]
+        lo, hi = self.stages[self.data["stage"]]
         self.data["progress"] = round(lo + (hi - lo) * max(0.0, min(1.0, fraction)), 4)
         self.flush()
 
@@ -133,12 +134,14 @@ def build_export_query(plan: Plan, info: SourceInfo, part_col: str) -> str:
     return f"SELECT s.*, m.part_id AS {p} FROM {src} JOIN plan.mapping m ON {' AND '.join(conds)}"
 
 
-def _run_with_progress(con: duckdb.DuckDBPyConnection, sql: str, status: Status) -> None:
+def run_with_progress(con: duckdb.DuckDBPyConnection, sql: str, status: Status) -> tuple | None:
+    """Run one statement while reporting DuckDB's progress; returns its first result row."""
     error: list[BaseException] = []
+    row: list[tuple | None] = [None]
 
     def target() -> None:
         try:
-            con.execute(sql)
+            row[0] = con.execute(sql).fetchone()
         except BaseException as exc:  # re-raised in the caller thread
             error.append(exc)
 
@@ -154,6 +157,7 @@ def _run_with_progress(con: duckdb.DuckDBPyConnection, sql: str, status: Status)
             status.within(pct / 100.0)
     if error:
         raise error[0]
+    return row[0]
 
 
 def count_csv_records(con: duckdb.DuckDBPyConnection, path: Path) -> int:
@@ -196,7 +200,7 @@ def run_job(job_dir: Path) -> None:
             )
         else:
             query = build_export_query(plan, info, part_col)
-            _run_with_progress(
+            run_with_progress(
                 con,
                 f"COPY ({query}) TO {ql(str(raw_dir))} (FORMAT csv, HEADER true, PARTITION_BY ({qi(part_col)}))",
                 status,

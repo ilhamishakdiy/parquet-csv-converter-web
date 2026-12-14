@@ -3,7 +3,7 @@
 Browsers never reveal real file paths, so the page asks the loopback API to open the
 dialog on this PC. Each dialog runs in a short-lived child process:
 
-    python -m backend.dialog <file|folder> [initial_dir]
+    python -m backend.dialog <file|folder> [--csv] [initial_dir]
 
 which prints {"path": "..."} or {"path": null} (cancelled) as JSON on stdout.
 """
@@ -21,12 +21,13 @@ from .errors import AppError
 from .settings import APP_DIR
 
 KINDS = ("file", "folder")
+FORMATS = ("parquet", "csv")
 DIALOG_TIMEOUT = 15 * 60
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _lock = threading.Lock()
 
 
-def _tk_dialog(kind: str, initial: str | None) -> str | None:
+def _tk_dialog(kind: str, initial: str | None, fmt: str = "parquet") -> str | None:
     import tkinter
     from tkinter import filedialog
 
@@ -37,12 +38,11 @@ def _tk_dialog(kind: str, initial: str | None) -> str | None:
     root.focus_force()
     try:
         if kind == "file":
-            path = filedialog.askopenfilename(
-                parent=root,
-                title="Choose a Parquet file (pick any shard to use its whole folder)",
-                initialdir=initial or None,
-                filetypes=[("Parquet files", "*.parquet"), ("All files", "*.*")],
-            )
+            if fmt == "csv":
+                title, types = "Choose a CSV file", [("CSV files", "*.csv"), ("All files", "*.*")]
+            else:
+                title, types = "Choose a Parquet file (pick any shard to use its whole folder)", [("Parquet files", "*.parquet"), ("All files", "*.*")]
+            path = filedialog.askopenfilename(parent=root, title=title, initialdir=initial or None, filetypes=types)
         else:
             path = filedialog.askdirectory(parent=root, title="Choose a folder", initialdir=initial or None, mustexist=True)
     finally:
@@ -50,13 +50,14 @@ def _tk_dialog(kind: str, initial: str | None) -> str | None:
     return str(Path(path)) if path else None
 
 
-def _powershell_dialog(kind: str, initial: str | None) -> str | None:
+def _powershell_dialog(kind: str, initial: str | None, fmt: str = "parquet") -> str | None:
     init = (initial or "").replace("'", "''")
     if kind == "file":
+        label, ext = ("CSV", "csv") if fmt == "csv" else ("Parquet", "parquet")
         body = (
             "$d = New-Object System.Windows.Forms.OpenFileDialog; "
-            "$d.Title = 'Choose a Parquet file'; "
-            "$d.Filter = 'Parquet files (*.parquet)|*.parquet|All files (*.*)|*.*'; "
+            f"$d.Title = 'Choose a {label} file'; "
+            f"$d.Filter = '{label} files (*.{ext})|*.{ext}|All files (*.*)|*.*'; "
             f"if ('{init}') {{ $d.InitialDirectory = '{init}' }}; "
             "if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.FileName) }"
         )
@@ -102,18 +103,20 @@ def sibling_parquet(path: Path) -> tuple[Path, int]:
     return folder, count
 
 
-def run_dialog(kind: str, initial: str | None) -> str | None:
+def run_dialog(kind: str, initial: str | None, fmt: str = "parquet") -> str | None:
     """Child-process entry: try Tk first, then the Windows Forms dialog."""
     try:
-        return _tk_dialog(kind, initial)
+        return _tk_dialog(kind, initial, fmt)
     except ImportError:
-        return _powershell_dialog(kind, initial)
+        return _powershell_dialog(kind, initial, fmt)
 
 
-def browse(kind: str, initial: str | None = None) -> str | None:
+def browse(kind: str, initial: str | None = None, fmt: str = "parquet") -> str | None:
     """Called by the API: show one dialog at a time and return the chosen path (None if cancelled)."""
     if kind not in KINDS:
         raise AppError("invalid_request", f"kind must be one of: {', '.join(KINDS)}")
+    if fmt not in FORMATS:
+        raise AppError("invalid_request", f"format must be one of: {', '.join(FORMATS)}")
     if initial:
         p = Path(initial.strip().strip('"'))
         while p != p.parent and not p.is_dir():  # start at the nearest existing folder
@@ -122,7 +125,7 @@ def browse(kind: str, initial: str | None = None) -> str | None:
     if not _lock.acquire(blocking=False):
         raise AppError("dialog_open", "A Browse window is already open. It may be behind the browser window.", 409)
     try:
-        args = [sys.executable, "-m", "backend.dialog", kind] + ([initial] if initial else [])
+        args = [sys.executable, "-m", "backend.dialog", kind] + (["--csv"] if fmt == "csv" else []) + ([initial] if initial else [])
         try:
             out = subprocess.run(
                 args,
@@ -144,12 +147,16 @@ def browse(kind: str, initial: str | None = None) -> str | None:
 
 
 def main() -> int:
-    kind = sys.argv[1] if len(sys.argv) > 1 else ""
+    args = sys.argv[1:]
+    kind = args.pop(0) if args else ""
     if kind not in KINDS:
-        print("usage: python -m backend.dialog <file|folder> [initial_dir]", file=sys.stderr)
+        print("usage: python -m backend.dialog <file|folder> [--csv] [initial_dir]", file=sys.stderr)
         return 2
-    initial = sys.argv[2] if len(sys.argv) > 2 else None
-    print(json.dumps({"path": run_dialog(kind, initial)}))
+    fmt = "parquet"
+    if args and args[0] == "--csv":
+        fmt = args.pop(0)[2:]
+    initial = args[0] if args else None
+    print(json.dumps({"path": run_dialog(kind, initial, fmt)}))
     return 0
 
 

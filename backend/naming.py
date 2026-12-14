@@ -31,6 +31,25 @@ def is_reserved_name(stem: str) -> bool:
     return stem.split(".")[0].rstrip(" ").upper() in _RESERVED
 
 
+def validate_file_name(name: str | None, extension: str) -> str:
+    """A user-typed output file name; the extension is added if missing."""
+    value = unicodedata.normalize("NFC", (name or "").strip())
+    if value.lower().endswith(extension):
+        value = value[: -len(extension)].rstrip()
+    if not value:
+        raise AppError("invalid_file_name", "Enter a file name.")
+    if len(value) > MAX_PREFIX:
+        raise AppError("invalid_file_name", f"The file name is too long (maximum {MAX_PREFIX} characters).")
+    bad = sorted(set(_INVALID.findall(value)))
+    if bad:
+        shown = " ".join(repr(c)[1:-1] for c in bad)
+        raise AppError("invalid_file_name", f"The file name contains characters Windows does not allow: {shown}")
+    if value.endswith(".") or value.startswith("."):
+        raise AppError("invalid_file_name", "The file name cannot start or end with a dot.")
+    if is_reserved_name(value):
+        raise AppError("invalid_file_name", f"'{value}' is a reserved Windows device name.")
+    return value + extension
+
 def validate_prefix(prefix: str | None) -> str:
     value = unicodedata.normalize("NFC", (prefix or "").strip())
     if not value:
