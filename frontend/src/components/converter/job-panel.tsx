@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Ban, CheckCircle2, Copy, FileSpreadsheet, FolderOpen, Loader2, RotateCcw, XCircle } from "lucide-react";
+import type { JobHandle } from "@/hooks/use-job";
 import { ApiError, api } from "@/lib/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -10,29 +11,65 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { displayValue, formatDuration, formatNumber } from "@/lib/format";
+import { displayValue, formatBytes, formatDuration, formatNumber } from "@/lib/format";
 import { roundEta, type Eta } from "@/lib/eta";
-import type { JobResult, JobStatus } from "@/lib/types";
+import type { CsvJobResult, JobKind, JobResult, JobStatus } from "@/lib/types";
 import { ErrorAlert, WarningsList } from "./warnings-list";
 
 const STAGES: Record<string, string> = {
   starting: "Starting",
   checking_source: "Checking the source file",
   exporting: "Writing CSV parts",
+  writing_parquet: "Writing the Parquet file",
   validating: "Verifying row counts",
   writing_catalog: "Writing _catalog.csv",
   publishing: "Publishing files",
 };
 
+const STARTING: JobStatus = {
+  job_id: "",
+  state: "running",
+  stage: "starting",
+  progress: 0,
+  parts_completed: 0,
+  parts_total: null,
+  elapsed_seconds: 0,
+  error: null,
+};
+
+/** The running job's progress, or its results once it succeeded. */
+export function JobPanel({ job, onReset, filterColumn = null }: { job: JobHandle; onReset: () => void; filterColumn?: string | null }) {
+  if (!job.jobId) return null;
+  if (job.status?.state === "succeeded" && job.result) {
+    return job.kind === "csv_to_parquet" ? (
+      <CsvJobResults result={job.result as CsvJobResult} onReset={onReset} />
+    ) : (
+      <JobResults result={job.result as JobResult} filterColumn={filterColumn} onReset={onReset} />
+    );
+  }
+  return (
+    <JobProgress
+      status={job.status ?? STARTING}
+      kind={job.kind}
+      eta={job.status ? job.eta : null}
+      onCancel={() => void job.cancel()}
+      cancelling={job.cancelling}
+      onReset={onReset}
+    />
+  );
+}
+
 /** FR-08: stage, completed parts, elapsed time, progress, errors and cancellation. */
 export function JobProgress({
   status,
+  kind = "parquet_to_csv",
   eta,
   onCancel,
   cancelling,
   onReset,
 }: {
   status: JobStatus;
+  kind?: JobKind | null;
   eta: Eta | null;
   onCancel: () => void;
   cancelling: boolean;
@@ -52,7 +89,7 @@ export function JobProgress({
         <CardDescription>
           {running
             ? "You can keep this page open. Closing the converter window stops the conversion."
-            : "No files or catalogue were published."}
+            : "Nothing was published."}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -68,13 +105,15 @@ export function JobProgress({
             <dt className="text-xs text-muted-foreground">Elapsed</dt>
             <dd className="tabular-nums">{formatDuration(status.elapsed_seconds)}</dd>
           </div>
-          <div>
-            <dt className="text-xs text-muted-foreground">Parts verified</dt>
-            <dd className="tabular-nums">
-              {formatNumber(status.parts_completed)}
-              {status.parts_total != null && ` / ${formatNumber(status.parts_total)}`}
-            </dd>
-          </div>
+          {kind !== "csv_to_parquet" && (
+            <div>
+              <dt className="text-xs text-muted-foreground">Parts verified</dt>
+              <dd className="tabular-nums">
+                {formatNumber(status.parts_completed)}
+                {status.parts_total != null && ` / ${formatNumber(status.parts_total)}`}
+              </dd>
+            </div>
+          )}
           {running && (
             <div>
               <dt className="text-xs text-muted-foreground">Time remaining (estimate)</dt>
@@ -145,17 +184,7 @@ export function JobResults({ result, filterColumn, onReset }: { result: JobResul
           </div>
         </dl>
 
-        <div className="space-y-1">
-          <h3 className="text-sm font-medium">Integrity checks</h3>
-          <ul className="space-y-1 text-sm">
-            {result.validation.checks.map((c) => (
-              <li key={c.name} className="flex items-start gap-2">
-                {c.passed ? <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-600" /> : <XCircle className="mt-0.5 size-4 shrink-0 text-destructive" />}
-                {c.detail}
-              </li>
-            ))}
-          </ul>
-        </div>
+        <Checks checks={result.validation.checks} />
 
         {result.oversized_files.length > 0 && (
           <p className="text-sm">
@@ -205,7 +234,70 @@ export function JobResults({ result, filterColumn, onReset }: { result: JobResul
   );
 }
 
-function OpenButtons({ jobId }: { jobId: string }) {
+/** CSV to Parquet: the one Parquet file written, its row count and checks. */
+export function CsvJobResults({ result, onReset }: { result: CsvJobResult; onReset: () => void }) {
+  return (
+    <Card className="border-emerald-300">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <CheckCircle2 className="size-5 text-emerald-600" /> Conversion complete
+        </CardTitle>
+        <CardDescription>
+          {result.file_name} was verified and published in {formatDuration(result.duration_seconds)}.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <OpenButtons jobId={result.job_id} catalog={false} />
+        <dl className="grid gap-3 rounded-lg border bg-muted/40 p-3 text-sm sm:grid-cols-2">
+          <PathRow label="Parquet file" value={result.output_path} />
+          <PathRow label="Destination folder" value={result.destination} />
+          <div>
+            <dt className="text-xs text-muted-foreground">Rows / columns</dt>
+            <dd className="tabular-nums">
+              {formatNumber(result.total_rows)} / {formatNumber(result.column_count)}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-muted-foreground">Size (CSV → Parquet)</dt>
+            <dd className="tabular-nums">
+              {formatBytes(result.source_bytes)} → {formatBytes(result.size_bytes)}
+            </dd>
+          </div>
+        </dl>
+        <Checks checks={result.validation.checks} />
+        <p className="text-xs text-muted-foreground">
+          {result.column_types === "text"
+            ? "Every column was saved as text."
+            : result.column_types === "reference"
+              ? `Column names, order and types were copied from ${result.reference_path}.`
+              : "Column types (numbers, dates, text) were detected from the CSV."}{" "}
+          Empty fields are saved as NULL; quoted empty text (&quot;&quot;) stays empty text. Compression: {result.compression}.
+        </p>
+        <Button variant="outline" onClick={onReset}>
+          <RotateCcw /> Convert another file
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
+function Checks({ checks }: { checks: { name: string; passed: boolean; detail: string }[] }) {
+  return (
+    <div className="space-y-1">
+      <h3 className="text-sm font-medium">Integrity checks</h3>
+      <ul className="space-y-1 text-sm">
+        {checks.map((c) => (
+          <li key={c.name} className="flex items-start gap-2">
+            {c.passed ? <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-600" /> : <XCircle className="mt-0.5 size-4 shrink-0 text-destructive" />}
+            {c.detail}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function OpenButtons({ jobId, catalog = true }: { jobId: string; catalog?: boolean }) {
   const [busy, setBusy] = useState<"folder" | "catalog" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const open = async (target: "folder" | "catalog") => {
@@ -225,9 +317,11 @@ function OpenButtons({ jobId }: { jobId: string }) {
         <Button onClick={() => open("folder")} disabled={busy !== null}>
           {busy === "folder" ? <Loader2 className="animate-spin" /> : <FolderOpen />} Open destination folder
         </Button>
-        <Button variant="outline" onClick={() => open("catalog")} disabled={busy !== null}>
-          {busy === "catalog" ? <Loader2 className="animate-spin" /> : <FileSpreadsheet />} Open _catalog.csv
-        </Button>
+        {catalog && (
+          <Button variant="outline" onClick={() => open("catalog")} disabled={busy !== null}>
+            {busy === "catalog" ? <Loader2 className="animate-spin" /> : <FileSpreadsheet />} Open _catalog.csv
+          </Button>
+        )}
       </div>
       <ErrorAlert message={error} />
     </div>

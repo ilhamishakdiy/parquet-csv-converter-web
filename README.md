@@ -2,7 +2,7 @@
 
 Live site: https://parquet-csv-converter.pages.dev (download the converter from [How to start](https://parquet-csv-converter.pages.dev/start/)).
 
-Converts large local Parquet files, or folders of Parquet shards such as BigQuery exports, into CSV parts. Parts respect row limits, filter values and intact groups (PRD v1.3). The website is only the interface: all reading, processing and writing happens on the user's PC through a local API on `127.0.0.1:8765`.
+Converts large local Parquet files, or folders of Parquet shards such as BigQuery exports, into CSV parts. Parts respect row limits, filter values and intact groups (PRD v1.3). It also converts the other way: one CSV file into one Parquet file. The website is only the interface: all reading, processing and writing happens on the user's PC through a local API on `127.0.0.1:8765`.
 
 ```
 frontend/   Next.js + Tailwind + shadcn/ui, static export (out/) for Cloudflare Pages
@@ -77,6 +77,18 @@ PS> cd frontend; bun install; bun run dev
 3. `/jobs` starts `python -m backend.worker` (one at a time). The worker joins the source to the plan with NULL-safe equality and writes every part in a single `COPY … PARTITION_BY` into a hidden staging folder inside the destination.
 4. The worker reads every part back to count its records and checks each against the plan and the total against the source. It re-checks the source fingerprint, writes `_catalog.csv` and renames everything into place. By default it never overwrites. With "Overwrite existing files" it moves same-named files aside first and puts them back if anything fails. Files with other names are never touched.
 5. Cancellation, failure or a crashed worker removes staging, and nothing is published.
+
+## CSV to Parquet
+
+The converter page has two modes. **CSV → Parquet** writes exactly one `.parquet` file. The user enters the destination folder and the file name (`.parquet` is added if missing).
+
+1. `/csv/inspect` takes one `.csv` file (a folder is refused). DuckDB sniffs the separator, header and column types from a sample. Encoding is UTF-8, UTF-16 when the file has a BOM, or Latin-1 as a fallback. The file is fingerprinted by path, size and modified time.
+2. `/csv/jobs` starts the same worker with `kind: csv_to_parquet`. Empty fields become NULL and quoted `""` stays empty text, so CSV parts made by this tool round-trip back to the same data.
+3. The Parquet file (Snappy compression) is written to a staging folder in the destination. The rows read from CSV must equal the rows in the Parquet metadata, and the column count must match, before the file is moved into place. An existing file of the same name is replaced only when "Replace the file if it already exists" is ticked.
+4. Column types have three modes:
+   * **Detect from the CSV** (default): types come from the first rows only. If a later value does not fit (e.g. text in a number column), the job fails and points to the other modes.
+   * **Keep every column as text:** every column is written as VARCHAR, which also keeps leading zeros.
+   * **Same as an existing Parquet file:** `/csv/reference` reads the schema (metadata only) of a reference `.parquet` file or folder of shards. The CSV must have exactly the same column names (case-sensitive) and the same column count. The CSV is read as text and each column is cast strictly to the reference type (`''` becomes NULL for non-text columns), in the reference's column order. A value that does not fit fails the job. Nested or special reference types (STRUCT, LIST, ENUM, BLOB, …) are refused. The written schema must equal the reference schema before the file is published.
 
 ## Security
 

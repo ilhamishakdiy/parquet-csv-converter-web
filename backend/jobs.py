@@ -29,6 +29,7 @@ class Job:
     created_destination: bool
     process: subprocess.Popen
     created_at: float
+    kind: str = "parquet_to_csv"
     cancelled: bool = False
 
 
@@ -44,9 +45,16 @@ class JobManager:
 
     def running(self) -> Job | None:
         for job in self.jobs.values():
-            if job.process.poll() is None:
+            if job.process.poll() is None and not self._reported_finish(job):
                 return job
         return None
+
+    @staticmethod
+    def _reported_finish(job: Job) -> bool:
+        # The worker writes its final status (after publishing or cleaning up) just before it exits,
+        # so a job that has reported a result no longer blocks a new one while its process winds down.
+        data = read_json(job.job_dir / "status.json") or {}
+        return data.get("state", "running") != "running"
 
     def start(self, spec: dict) -> str:
         with self.lock:
@@ -80,6 +88,7 @@ class JobManager:
                 created_destination=bool(spec.get("create_destination")),
                 process=process,
                 created_at=time.time(),
+                kind=spec.get("kind", "parquet_to_csv"),
             )
             return job_id
 

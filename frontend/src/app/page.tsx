@@ -1,5 +1,6 @@
 import Link from "next/link";
 import {
+  ArrowLeftRight,
   ArrowRight,
   BookOpen,
   FileSpreadsheet,
@@ -44,6 +45,11 @@ const FEATURES = [
     title: "Checked before you see it",
     body: "Every file's row count is verified against the source before it appears. Existing files are only replaced if you choose to.",
   },
+  {
+    icon: ArrowLeftRight,
+    title: "CSV back to Parquet",
+    body: "Switch to CSV → Parquet to turn a CSV file into a Parquet file. You choose the folder and the file name.",
+  },
 ];
 
 const STEPS = [
@@ -75,7 +81,7 @@ export default function HomePage() {
             <p className="text-muted-foreground">
               Parquet files from BigQuery or data pipelines are often millions of rows: too big to open, and in a
               format Excel can&apos;t read. This converter splits them into CSV files you can actually use, keeping
-              related rows together. No coding needed.
+              related rows together. It also converts a CSV file to Parquet. No coding needed.
             </p>
             <p className="text-sm text-muted-foreground">Made for internal use within MR DIY.</p>
             <div className="flex flex-wrap gap-2">

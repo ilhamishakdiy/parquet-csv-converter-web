@@ -6,13 +6,17 @@ export type Health = {
   api_version: string;
   paired: boolean;
   running_job_id?: string | null;
+  running_job_kind?: JobKind | null;
   approved_roots?: string[];
 };
 
-/** folder/folder_parquet_count are set when a picked file sits among other .parquet shards. */
+/** Which way a conversion goes. */
+export type JobKind = "parquet_to_csv" | "csv_to_parquet";
+
+/** folder/folder_parquet_count are set when a picked file sits among other files of its type (.parquet or .csv). */
 export type BrowseResult = { path: string | null; folder: string | null; folder_parquet_count: number };
 
-export type Column ={ name: string; type: string; scalar: boolean };
+export type Column = { name: string; type: string; scalar: boolean };
 
 export type SourceInfo = {
   path: string;
@@ -120,5 +124,50 @@ export type JobResult = {
   oversized_files: string[];
   duration_seconds: number;
   warnings: PlanWarning[];
+  validation: { status: string; checks: { name: string; passed: boolean; detail: string }[] };
+};
+
+/** POST /csv/inspect: one .csv file. */
+export type CsvSourceInfo = {
+  format: "csv";
+  path: string;
+  file_name: string;
+  size_bytes: number;
+  encoding: string;
+  delimiter: string;
+  has_header: boolean;
+  columns: Column[];
+  fingerprint: string;
+};
+
+/** How CSV to Parquet sets column types: detected from the CSV, all text, or copied from an existing Parquet file. */
+export type CsvColumnTypes = "detect" | "text" | "reference";
+
+/** POST /csv/reference: can the CSV use the reference Parquet file's column types? */
+export type CsvReferenceCheck = {
+  reference_path: string;
+  file_name: string;
+  file_count: number;
+  matches: boolean;
+  problems: string[];
+  same_order: boolean;
+  /** In the reference's order; csv_type is null when the CSV lacks the column. */
+  columns: { name: string; type: string; csv_type: string | null }[];
+};
+
+export type CsvJobResult = {
+  job_id: string;
+  kind: "csv_to_parquet";
+  destination: string;
+  output_path: string;
+  file_name: string;
+  size_bytes: number;
+  total_rows: number;
+  column_count: number;
+  source_bytes: number;
+  column_types: CsvColumnTypes;
+  reference_path: string | null;
+  compression: string;
+  duration_seconds: number;
   validation: { status: string; checks: { name: string; passed: boolean; detail: string }[] };
 };

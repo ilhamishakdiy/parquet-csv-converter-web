@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import dialog, naming
+from . import csv_to_parquet, dialog, naming
 from .errors import AppError
 from .exporter import remove_tree
 from .inspection import SourceInfo, current_fingerprint, inspect_source
@@ -62,10 +62,27 @@ class JobBody(BaseModel):
     acknowledge_oversize: bool = False
 
 
+class CsvJobBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fingerprint: str
+    destination_dir: str
+    file_name: str
+    column_types: Literal["detect", "text", "reference"] = "detect"
+    reference_path: str | None = None
+    overwrite: bool = False
+
+
+class CsvReferenceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fingerprint: str
+    reference_path: str
+
+
 class BrowseBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["file", "folder"]
     initial_path: str | None = None
+    format: Literal["parquet", "csv"] = "parquet"
 
 
 class OpenBody(BaseModel):
@@ -78,6 +95,7 @@ class State:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.inspections: dict[str, SourceInfo] = {}
+        self.csv_inspections: dict[str, csv_to_parquet.CsvSourceInfo] = {}
         self.previews: dict[str, tuple[Plan, Path]] = {}
         self.lock = threading.Lock()
         self.jobs = JobManager(cfg.work_dir)
@@ -130,6 +148,7 @@ def create_app(cfg: Config, token: str) -> FastAPI:
         if paired:
             running = state.jobs.running()
             body["running_job_id"] = running.job_id if running else None
+            body["running_job_kind"] = running.kind if running else None
             body["approved_roots"] = [str(r) for r in cfg.approved_roots]
         return body
 
@@ -137,9 +156,9 @@ def create_app(cfg: Config, token: str) -> FastAPI:
     def browse(body: BrowseBody):
         # Opens a native dialog on this PC; the chosen path is still validated by /inspect and /jobs.
         initial = body.initial_path or (str(cfg.approved_roots[0]) if cfg.approved_roots else None)
-        path = dialog.browse(body.kind, initial)
+        path = dialog.browse(body.kind, initial, body.format)
         out: dict = {"path": path, "folder": None, "folder_parquet_count": 0}
-        if path and body.kind == "file":
+        if path and body.kind == "file" and body.format == "parquet":
             # A picked shard (e.g. 000000000000.parquet) lets the user choose the whole folder.
             folder, count = dialog.sibling_parquet(Path(path))
             if count > 1:
@@ -150,7 +169,10 @@ def create_app(cfg: Config, token: str) -> FastAPI:
     def open_output(body: OpenBody):
         # Only paths from a succeeded job's own result can be opened; the client never sends a path.
         result = state.jobs.result(body.job_id)
-        target = Path(result["destination"] if body.target == "folder" else result["catalog_path"])
+        key = "destination" if body.target == "folder" else "catalog_path"
+        if key not in result:
+            raise AppError("not_found", "This conversion has no catalogue file.", 404)
+        target = Path(result[key])
         dialog.open_in_shell(target)
         return {"opened": str(target)}
 
@@ -238,6 +260,81 @@ def create_app(cfg: Config, token: str) -> FastAPI:
                     pass
             raise
         return {"job_id": job_id, "destination": str(destination), "warnings": warnings}
+
+    @app.post("/csv/inspect")
+    def csv_inspect(body: InspectBody):
+        path = resolve_local_path(body.source_path, cfg.approved_roots, cfg.allow_network_paths, "Source")
+        spill = state.spill(f"csv-inspect-{uuid.uuid4().hex[:8]}")
+        try:
+            info = csv_to_parquet.inspect_csv(path, spill, cfg.memory_limit, cfg.threads)
+        finally:
+            remove_tree(spill)
+        with state.lock:
+            state.csv_inspections[info.fingerprint] = info
+        return info.to_public()
+
+    def reference_schema(raw: str) -> SourceInfo:
+        """Schema of an existing Parquet file or folder of shards (metadata only)."""
+        path = resolve_local_path(raw, cfg.approved_roots, cfg.allow_network_paths, "Reference Parquet")
+        spill = state.spill(f"csv-ref-{uuid.uuid4().hex[:8]}")
+        try:
+            return inspect_source(path, spill, cfg.memory_limit, cfg.threads)
+        finally:
+            remove_tree(spill)
+
+    @app.post("/csv/reference")
+    def csv_reference(body: CsvReferenceBody):
+        info = state.csv_inspections.get(body.fingerprint)
+        if not info:
+            raise AppError("unknown_fingerprint", "Inspect the CSV file again.", 409)
+        ref = reference_schema(body.reference_path)
+        return {
+            "reference_path": ref.path,
+            "file_name": ref.file_name,
+            "file_count": len(ref.files),
+            **csv_to_parquet.compare_reference(info, ref.columns),
+        }
+
+    @app.post("/csv/jobs")
+    def create_csv_job(body: CsvJobBody):
+        info = state.csv_inspections.get(body.fingerprint)
+        if not info:
+            raise AppError("unknown_fingerprint", "Inspect the CSV source again before converting.", 409)
+        name = naming.validate_file_name(body.file_name, ".parquet")
+        reference = None
+        if body.column_types == "reference":
+            if not (body.reference_path or "").strip():
+                raise AppError("reference_required", "Choose the existing Parquet file to copy the column types from.")
+            ref = reference_schema(body.reference_path)
+            check = csv_to_parquet.compare_reference(info, ref.columns)
+            if not check["matches"]:
+                raise AppError("reference_mismatch", "The CSV columns do not match the reference Parquet file. " + " ".join(check["problems"]))
+            reference = {"path": ref.path, "columns": [[c.name, c.type] for c in ref.columns]}
+        spill = state.spill(f"csv-job-check-{uuid.uuid4().hex[:8]}")
+        try:
+            if csv_to_parquet.current_fingerprint(info, spill, cfg.memory_limit, cfg.threads) != info.fingerprint:
+                raise AppError("source_changed", "The CSV source changed since it was inspected. Inspect it again.", 409)
+        finally:
+            remove_tree(spill)
+        destination, created, warnings = _prepare_csv_destination(cfg, info, name, body)
+        spec = {
+            "kind": "csv_to_parquet",
+            "source": info.to_spec(),
+            "destination": str(destination),
+            "file_name": name,
+            "create_destination": created,
+            "column_types": body.column_types,
+            "reference": reference,
+            "overwrite": body.overwrite,
+            "memory_limit": cfg.memory_limit,
+            "threads": cfg.threads,
+        }
+        try:
+            job_id = state.jobs.start(spec)
+        except Exception:
+            _undo(destination, created)
+            raise
+        return {"job_id": job_id, "destination": str(destination), "output_path": str(destination / name), "warnings": warnings}
 
     @app.get("/jobs/{job_id}")
     def job_status(job_id: str):
@@ -357,6 +454,61 @@ def _prepare_destination(cfg: Config, plan: Plan, info: SourceInfo, body: JobBod
         )
     if free < estimate:
         warnings.append(f"Low disk space: {_gib(free)} free, the CSV output may need about {_gib(estimate)}.")
+    spill_free = shutil.disk_usage(cfg.data_dir if cfg.data_dir.exists() else Path(os.path.abspath(os.sep))).free
+    if spill_free < 10 * 1024**3:
+        warnings.append(f"Only {_gib(spill_free)} free for DuckDB temporary files ({cfg.work_dir}). Large jobs may fail.")
+    return dest, created, warnings
+
+
+def _open_destination(cfg: Config, raw: str) -> tuple[Path, bool]:
+    dest = resolve_local_path(raw, cfg.approved_roots, cfg.allow_network_paths, "Destination folder")
+    if dest.exists() and not dest.is_dir():
+        raise AppError("destination_not_folder", "The destination is a file, not a folder.")
+    if dest.exists():
+        return dest, False
+    if not dest.parent.exists():
+        raise AppError("destination_missing", f"The parent folder does not exist: {dest.parent}")
+    dest.mkdir()
+    return dest, True
+
+
+def _prepare_csv_destination(cfg: Config, info: csv_to_parquet.CsvSourceInfo, name: str, body: CsvJobBody) -> tuple[Path, bool, list[str]]:
+    dest, created = _open_destination(cfg, body.destination_dir)
+    warnings: list[str] = []
+    try:
+        probe = dest / f".pqcsv-write-test-{uuid.uuid4().hex[:8]}"
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError as exc:
+        _undo(dest, created)
+        raise AppError("destination_not_writable", f"Cannot write to the destination folder: {exc}", 403) from exc
+
+    target = dest / name
+    if target.exists() and not target.is_file():
+        _undo(dest, created)
+        raise AppError("destination_collision", f"{name} is a folder in the destination and cannot be replaced.", 409)
+    if target.exists() and not body.overwrite:
+        _undo(dest, created)
+        raise AppError(
+            "destination_collision",
+            f"{name} already exists in the destination. Choose another file name, or tick 'Replace it if it already exists'.",
+            409,
+        )
+    if target.exists():
+        warnings.append(f"The existing {name} will be replaced.")
+
+    staging_len = len(str(dest)) + len("\\.pqcsv-staging-xxxxxxxxxxxx\\") + len(name)
+    if max(len(str(target)), staging_len) > WINDOWS_MAX_PATH:
+        _undo(dest, created)
+        raise AppError(
+            "path_too_long",
+            f"The output path would exceed Windows' {WINDOWS_MAX_PATH}-character limit. Use a shorter folder or file name.",
+        )
+
+    # Parquet is compressed, usually well under half the CSV size.
+    free = shutil.disk_usage(dest).free
+    if free < info.size_bytes // 2:
+        warnings.append(f"Low disk space: {_gib(free)} free. The Parquet file may need up to {_gib(info.size_bytes // 2)}.")
     spill_free = shutil.disk_usage(cfg.data_dir if cfg.data_dir.exists() else Path(os.path.abspath(os.sep))).free
     if spill_free < 10 * 1024**3:
         warnings.append(f"Only {_gib(spill_free)} free for DuckDB temporary files ({cfg.work_dir}). Large jobs may fail.")

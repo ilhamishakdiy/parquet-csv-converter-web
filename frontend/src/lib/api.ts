@@ -1,4 +1,17 @@
-import type { BrowseResult, CollisionPolicy, Health, JobResult, JobStatus, Plan, PreviewRequest, SourceInfo } from "./types";
+import type {
+  BrowseResult,
+  CollisionPolicy,
+  CsvColumnTypes,
+  CsvJobResult,
+  CsvReferenceCheck,
+  CsvSourceInfo,
+  Health,
+  JobResult,
+  JobStatus,
+  Plan,
+  PreviewRequest,
+  SourceInfo,
+} from "./types";
 
 // The browser talks only to the loopback API; data never leaves the PC.
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://127.0.0.1:8765";
@@ -75,8 +88,13 @@ async function request<T>(method: "GET" | "POST", path: string, body?: unknown):
 export const api = {
   health: () => request<Health>("GET", "/health"),
   /** Opens the native Windows dialog on this PC; resolves to null if the user cancels. */
-  browse: (kind: "file" | "folder", initial_path?: string) =>
-    request<BrowseResult>("POST", "/browse", { kind, initial_path: initial_path || null }),
+  browse: (kind: "file" | "folder", initial_path?: string, format: "parquet" | "csv" = "parquet") =>
+    // format is sent only for CSV, so converters older than CSV support still accept Parquet browsing.
+    request<BrowseResult>("POST", "/browse", {
+      kind,
+      initial_path: initial_path || null,
+      ...(format === "csv" ? { format } : {}),
+    }),
   inspect: (source_path: string) => request<SourceInfo>("POST", "/inspect", { source_path }),
   preview: (req: PreviewRequest) => request<Plan>("POST", "/preview", req),
   createJob: (body: {
@@ -85,10 +103,25 @@ export const api = {
     collision_policy: CollisionPolicy;
     acknowledge_oversize: boolean;
   }) => request<{ job_id: string; destination: string; warnings: string[] }>("POST", "/jobs", body),
+  csvInspect: (source_path: string) => request<CsvSourceInfo>("POST", "/csv/inspect", { source_path }),
+  /** CSV to Parquet: writes one .parquet file named file_name into destination_dir. */
+  /** Compares the CSV's column names with an existing Parquet file (or folder of shards). */
+  csvReference: (fingerprint: string, reference_path: string) =>
+    request<CsvReferenceCheck>("POST", "/csv/reference", { fingerprint, reference_path }),
+  createCsvJob: (body: {
+    fingerprint: string;
+    destination_dir: string;
+    file_name: string;
+    column_types: CsvColumnTypes;
+    reference_path: string | null;
+    overwrite: boolean;
+  }) =>
+    request<{ job_id: string; destination: string; output_path: string; warnings: string[] }>("POST", "/csv/jobs", body),
   jobStatus: (id: string) => request<JobStatus>("GET", `/jobs/${encodeURIComponent(id)}`),
   cancelJob: (id: string) => request<JobStatus>("POST", `/jobs/${encodeURIComponent(id)}/cancel`),
   /** Opens a finished job's destination folder (Explorer) or _catalog.csv (default app) on this PC. */
   openOutput: (job_id: string, target: "folder" | "catalog") =>
     request<{ opened: string }>("POST", "/open", { job_id, target }),
   jobResult: (id: string) => request<JobResult>("GET", `/jobs/${encodeURIComponent(id)}/result`),
+  csvJobResult: (id: string) => request<CsvJobResult>("GET", `/jobs/${encodeURIComponent(id)}/result`),
 };
